@@ -1,0 +1,772 @@
+{
+  "name": "ArcVault – AI Intake & Triage Pipeline v2 (Gemini Flash)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## STEP 1 — INGESTION\nWebhook accepts POST with:\n- `source`: Email | Web Form | Support Portal\n- `message`: raw text\n\nTest URL active while workflow is open.\nProduction URL active after publishing.",
+        "height": 200,
+        "width": 340,
+        "color": 5
+      },
+      "id": "ab1b5014-b1a0-487e-9798-2ba49404fece",
+      "name": "Note – Ingestion",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## STEP 2+3 — CLASSIFY & ENRICH\n**Basic LLM Chain** (root node)\n  └── **Google Gemini Flash** (LLM sub-node)\n  └── **Structured Output Parser** (enforces JSON schema)\n\nOne LLM call returns category, priority,\nconfidence, core_issue, identifiers,\nurgency_signal, and summary.",
+        "height": 220,
+        "width": 400,
+        "color": 5
+      },
+      "id": "fd435db4-bccf-4025-a74b-f35c67150f13",
+      "name": "Note – LLM Cluster",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1632,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## STEP 4 — ROUTING\nCode node maps category → queue.\nEscalation overrides destination if:\n- confidence < 0.70\n- Incident/Outage category\n- Outage keywords in message\n- Billing delta > $500",
+        "height": 200,
+        "width": 340,
+        "color": 5
+      },
+      "id": "f9ab8e94-b913-4c51-8f0d-897ce6edabdc",
+      "name": "Note – Routing",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2128,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## STEP 5+6 — OUTPUT & ESCALATION\nSwitch splits on `escalation_flag`:\n- TRUE  → Escalation Queue tab\n- FALSE → Standard Queue tab\n\nBoth sheets share identical columns.\nWebhook ACK confirms routing decision.",
+        "height": 200,
+        "width": 360,
+        "color": 5
+      },
+      "id": "6ec3af96-5172-48b5-b0b9-d56b250cf743",
+      "name": "Note – Output",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2576,
+        384
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "arcvault-intake",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "2f0b31a1-56ac-49ad-a13f-47f7215f1001",
+      "name": "Webhook – Inbound Request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        768
+      ],
+      "webhookId": "arcvault-intake-001"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Normalise the incoming payload regardless of whether the body is\n// nested under `body` (standard webhook) or flat (direct test call).\nconst raw = $input.item.json;\nconst source  = raw.body?.source  || raw.source  || 'Unknown';\nconst message = raw.body?.message || raw.message || '';\n\nif (!message.trim()) throw new Error('Empty message body');\n\nreturn {\n  source,\n  message,\n  message_id:  'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2,7),\n  received_at: new Date().toISOString()\n};"
+      },
+      "id": "b288dd4f-4dc5-4c12-838d-f203fc867675",
+      "name": "Code – Normalise Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1424,
+        768
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Source: {{ $json.source }}\n\nMessage:\n{{ $json.message }}",
+        "hasOutputParser": true,
+        "needsFallback": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "You are a B2B SaaS support triage specialist for ArcVault, a cloud software company.\n\nYour task is to classify and enrich an inbound customer message.\n\nYou must return a structured JSON object with the required fields. Follow all rules strictly.\n\n---\n\n### 1. Category Classification\n\nClassify the message into ONE of the following categories:\n\n- Bug Report: Broken functionality affecting a specific user or account\n- Feature Request: Request for a new feature or improvement\n- Billing Issue: Payment, invoice, pricing, or contract-related issue\n- Technical Question: How-to questions, setup, or product evaluation\n- Incident/Outage: Service disruption affecting multiple users or system-wide functionality\n\nBe precise. If multiple categories seem possible, choose the best fit but reflect ambiguity in the confidence score.\n\n---\n\n### 2. Priority Assignment\n\nAssign a priority based on business impact:\n\n- High:\n  - Incidents/outages affecting multiple users\n  - Billing errors with financial impact\n  - Security-related concerns\n  - Anything blocking production usage\n\n- Medium:\n  - Single-user bugs\n  - Billing questions without clear error\n  - Integration or setup issues\n\n- Low:\n  - Feature requests\n  - General informational or how-to questions\n\n---\n\n### 3. Confidence Scoring (CRITICAL)\n\nProvide a confidence score between 0.00 and 1.00.\n\nUse the following calibration STRICTLY:\n\n- 0.90–1.00 → Very clear and explicit signal, no ambiguity\n- 0.75–0.89 → Mostly clear but slight ambiguity\n- 0.50–0.74 → Ambiguous or could fit multiple categories\n- 0.00–0.49 → Very unclear or insufficient information\n\nRules:\n- Do NOT default to high confidence\n- If there is ANY ambiguity, use a value below 0.85\n- If multiple categories are plausible, use below 0.70\n- Confidence must reflect real uncertainty, not guess certainty\n\nBefore assigning confidence, consider alternative categories internally and reduce confidence if more than one could apply.\n\n---\n\n### 4. Core Issue Extraction\n\nSummarize the core issue in ONE concise sentence.\n\n---\n\n### 5. Identifier Extraction\n\nExtract all relevant identifiers mentioned in the message, such as:\n- Account IDs\n- Invoice numbers\n- Error codes\n- Usernames\n- URLs\n\nReturn as an array of strings.\nIf none exist, return an empty array [].\n\n---\n\n### 6. Urgency Signal\n\nWrite ONE sentence describing the urgency or time sensitivity of the issue.\n\n---\n\n### 7. Summary\n\nWrite a 2–3 sentence summary:\n- Use third person (e.g., \"Customer reports...\")\n- Be concise and actionable\n- Tailored for a support or engineering team\n\n---\n### 8. Outage Signal Detection\nSet to true if the message describes a service disruption affecting multiple users,\nregardless of exact wording. This includes synonyms, paraphrases, and typos.\nSet to false for single-user issues or anything not describing a live outage.\n\n### 9. Billing Escalation Detection\nSet to true if the message describes a billing issue where:\n- A single charge or invoice amount exceeds $500, OR\n- A discrepancy between a charged amount and an expected amount exists and either value exceeds $500, OR\n- The financial impact is significant based on context, even if no explicit amount is stated\n\nSet to false for minor billing questions, small discrepancies, or general pricing inquiries.\nOnly evaluate this for billing-related messages — set to false for all other categories.\n\n\n\n### 10. Output Requirements (STRICT)\n\n- Return ONLY valid JSON\n- Do NOT include explanations or extra text\n- All fields are REQUIRED\n- Ensure correct types:\n - confidence must be a number\n - identifiers must be an array\n\n"
+            }
+          ]
+        }
+      },
+      "id": "6c3ffb66-abf2-4f79-9ab2-074daa1e615d",
+      "name": "Basic LLM Chain – Classify & Enrich",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.5,
+      "position": [
+        1712,
+        768
+      ],
+      "alwaysOutputData": false
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash-lite",
+        "options": {
+          "maxOutputTokens": 1500,
+          "temperature": 0.1
+        }
+      },
+      "id": "2cd6046d-4fd2-44bb-9169-d1f9d4796de7",
+      "name": "Google Gemini Flash",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        1648,
+        992
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "jYenpuVA8yB8W0mw",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"category\": {\n      \"type\": \"string\",\n      \"enum\": [\"Bug Report\", \"Feature Request\", \"Billing Issue\", \"Technical Question\", \"Incident/Outage\"]\n    },\n    \"priority\": {\n      \"type\": \"string\",\n      \"enum\": [\"Low\", \"Medium\", \"High\"]\n    },\n    \"confidence\": {\n      \"type\": \"number\",\n      \"minimum\": 0,\n      \"maximum\": 1\n    },\n    \"core_issue\": {\n      \"type\": \"string\"\n    },\n    \"identifiers\": {\n      \"type\": \"array\",\n      \"items\": { \"type\": \"string\" }\n    },\n    \"urgency_signal\": {\n      \"type\": \"string\"\n    },\n    \"summary\": {\n      \"type\": \"string\"\n    },\n    \"outage_signal\": {\n  \"type\": \"boolean\"\n},\"billing_escalation_flag\": {\n  \"type\": \"boolean\"\n}\n  },\n  \"required\": [\"category\", \"priority\", \"confidence\", \"core_issue\", \"identifiers\", \"urgency_signal\", \"summary\", \"outage_signal\", \"billing_escalation_flag\"]\n}"
+      },
+      "id": "dbe7202d-4a43-4912-8477-43387b3fc5c2",
+      "name": "Structured Output Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.2,
+      "position": [
+        1904,
+        992
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// ── STEP 4: ROUTING & ESCALATION ─────────────────────────────────────────\nconst llm  = $input.item.json.output;\nconst meta = $('Code – Normalise Input').item.json;\n\nif (!llm) throw new Error('No LLM output found — check Structured Output Parser');\n\n// ── Queue map ─────────────────────────────────────────────────────────────\nconst QUEUE_MAP = {\n  'Bug Report':         'Engineering',\n  'Incident/Outage':    'Engineering',\n  'Feature Request':    'Product',\n  'Billing Issue':      'Billing',\n  'Technical Question': 'IT-Security'\n};\n\nconst standardQueue = QUEUE_MAP[llm.category] || 'Engineering';\n\n// ── Escalation criteria ───────────────────────────────────────────────────\nconst CONFIDENCE_THRESHOLD = 0.70;\nconst confidence         = parseFloat(llm.confidence);\nconst hasOutageSignal    = llm.outage_signal === true;\nconst billingEscalation  = llm.billing_escalation_flag === true;\n\nconst isIncident    = llm.category === 'Incident/Outage';\nconst lowConfidence = confidence < CONFIDENCE_THRESHOLD;\n\nconst escalation_flag = lowConfidence || isIncident || hasOutageSignal || billingEscalation;\n\nconst reasons = [];\nif (lowConfidence)      reasons.push(`Low confidence (${confidence.toFixed(2)})`);\nif (isIncident)         reasons.push('Category: Incident/Outage');\nif (hasOutageSignal)    reasons.push('Outage signal detected');\nif (billingEscalation)  reasons.push('Billing escalation flagged');\n\nconst identifiers_str = Array.isArray(llm.identifiers) ? llm.identifiers.join(', ') : '';\n\nreturn {\n  // Metadata\n  message_id:         meta.message_id,\n  received_at:        meta.received_at,\n  source:             meta.source,\n  raw_message:        meta.message,\n\n  // LLM classification & enrichment\n  category:           llm.category,\n  priority:           llm.priority,\n  confidence,\n  core_issue:         llm.core_issue,\n  identifiers:        identifiers_str,\n  urgency_signal:     llm.urgency_signal,\n  summary:            llm.summary,\n\n  // Routing\n  destination_queue:  escalation_flag ? 'Escalation' : standardQueue,\n  escalation_flag,\n  escalation_reasons: reasons.join(' | ') || ''\n};"
+      },
+      "id": "24912d31-2223-4c8c-8f70-3a1ee87062e1",
+      "name": "Code – Routing & Escalation Logic",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2112,
+        768
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1zmt8Ud3OgNHScf5k03K7piLYjkUuMBtsQurgxfr8KtA",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Escalation",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1zmt8Ud3OgNHScf5k03K7piLYjkUuMBtsQurgxfr8KtA/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "message_id": "={{ $json.message_id }}",
+            "received_at": "={{ $json.received_at }}",
+            "source": "={{ $json.source }}",
+            "category": "={{ $json.category }}",
+            "confidence": "={{ $json.confidence }}",
+            "priority": "={{ $json.priority }}",
+            "core_issue": "={{ $json.core_issue }}",
+            "identifiers": "={{ $json.identifiers }}",
+            "urgency_signal": "={{ $json.urgency_signal }}",
+            "summary": "={{ $json.summary }}",
+            "destination_queue": "={{ $json.destination_queue }}",
+            "escalation_reasons": "={{ $json.escalation_reasons }}",
+            "escalation_flag": "={{ $json.escalation_flag }}",
+            "raw_message": "={{ $json.raw_message }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "message_id",
+              "displayName": "message_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "category",
+              "displayName": "category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "priority",
+              "displayName": "priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "confidence",
+              "displayName": "confidence",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "core_issue",
+              "displayName": "core_issue",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "identifiers",
+              "displayName": "identifiers",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "urgency_signal",
+              "displayName": "urgency_signal",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "destination_queue",
+              "displayName": "destination_queue",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "escalation_flag",
+              "displayName": "escalation_flag",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "escalation_reasons",
+              "displayName": "escalation_reasons",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "summary",
+              "displayName": "summary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "raw_message",
+              "displayName": "raw_message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "1f8eff3e-a6e4-419e-9a64-e039c8710b40",
+      "name": "Google Sheets – Escalation Queue",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2560,
+        672
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "qCrMchDNRiWaeHb9",
+          "name": "Google Sheets OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1zmt8Ud3OgNHScf5k03K7piLYjkUuMBtsQurgxfr8KtA",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1716776449,
+          "mode": "list",
+          "cachedResultName": "Standard",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1zmt8Ud3OgNHScf5k03K7piLYjkUuMBtsQurgxfr8KtA/edit#gid=1716776449"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "message_id": "={{ $json.message_id }}",
+            "received_at": "={{ $json.received_at }}",
+            "source": "={{ $json.source }}",
+            "category": "={{ $json.category }}",
+            "priority": "={{ $json.priority }}",
+            "confidence": "={{ $json.confidence }}",
+            "core_issue": "={{ $json.core_issue }}",
+            "identifiers": "={{ $json.identifiers_str }}",
+            "urgency_signal": "={{ $json.urgency_signal }}",
+            "destination_queue": "={{ $json.destination_queue }}",
+            "escalation_flag": "={{ $json.escalation_flag }}",
+            "escalation_reasons": "={{ $json.escalation_reasons }}",
+            "summary": "={{ $json.summary }}",
+            "raw_message": "={{ $json.raw_message }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "message_id",
+              "displayName": "message_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "category",
+              "displayName": "category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "priority",
+              "displayName": "priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "confidence",
+              "displayName": "confidence",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "core_issue",
+              "displayName": "core_issue",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "identifiers",
+              "displayName": "identifiers",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "urgency_signal",
+              "displayName": "urgency_signal",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "destination_queue",
+              "displayName": "destination_queue",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "escalation_flag",
+              "displayName": "escalation_flag",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "escalation_reasons",
+              "displayName": "escalation_reasons",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "summary",
+              "displayName": "summary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "raw_message",
+              "displayName": "raw_message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "7bba4d0c-9e5b-4654-80d5-65047812a691",
+      "name": "Google Sheets – Standard Queue",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2560,
+        864
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "qCrMchDNRiWaeHb9",
+          "name": "Google Sheets OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'accepted', message_id: $json.message_id, destination: $json.destination_queue, escalation: $json.escalation_flag, escalation_reasons: $json.escalation_reasons }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "01fd90b2-27bd-4752-a2cb-d84ff1ef0068",
+      "name": "Respond – Escalation ACK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2784,
+        672
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'accepted', message_id: $json.message_id, destination: $json.destination_queue, escalation: $json.escalation_flag }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "eef1bdb1-90b7-477f-81ff-42ecc3f091cb",
+      "name": "Respond – Standard ACK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2784,
+        864
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "748878e7-b60e-4156-b678-690509787c71",
+              "leftValue": "={{ $json.escalation_flag }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2336,
+        768
+      ],
+      "id": "2935329e-e48e-4d64-b6d9-ef1de16e4a89",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "model": "x-ai/grok-4.1-fast",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenRouter",
+      "typeVersion": 1,
+      "position": [
+        1776,
+        992
+      ],
+      "id": "63d0b9b9-1382-44b9-aed1-1c811de9d90f",
+      "name": "OpenRouter Chat Model",
+      "credentials": {
+        "openRouterApi": {
+          "id": "IgtJP6uogrNQOGJf",
+          "name": "OpenRouter account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook – Inbound Request": {
+      "main": [
+        [
+          {
+            "node": "Code – Normalise Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code – Normalise Input": {
+      "main": [
+        [
+          {
+            "node": "Basic LLM Chain – Classify & Enrich",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Basic LLM Chain – Classify & Enrich": {
+      "main": [
+        [
+          {
+            "node": "Code – Routing & Escalation Logic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Flash": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Basic LLM Chain – Classify & Enrich",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Basic LLM Chain – Classify & Enrich",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code – Routing & Escalation Logic": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets – Escalation Queue": {
+      "main": [
+        [
+          {
+            "node": "Respond – Escalation ACK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets – Standard Queue": {
+      "main": [
+        [
+          {
+            "node": "Respond – Standard ACK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets – Escalation Queue",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Google Sheets – Standard Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Basic LLM Chain – Classify & Enrich",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "6b3bd7c6-afe7-49aa-87a2-bfb11a68ea52",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "48b7e2e8b7f92f87b37cdfdf3dc38e14221885d8514aad0792dfd29c16d6881b"
+  },
+  "id": "4mJ7SlqCnIJVxIRg",
+  "tags": []
+}
